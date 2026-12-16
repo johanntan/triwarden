@@ -11,7 +11,8 @@ with the `accessibility` label.
 - Every icon-only button has a spoken label: favorite, edit, trash, restore, delete forever, lock,
   reveal/hide, copy *field*, generate password, remove field, clear search, retry Touch ID, open item.
 - Vault rows, Quick Search results and AutoFill rows read as one element (name, then username or site),
-  with the button trait. The selected vault row also has the selected trait.
+  with the button trait. The vault list is a native macOS table, so VoiceOver reads it like Mail's message list:
+  ↑ / ↓ select the next item and VoiceOver reads it, and the selection is announced.
 - Menu bar panel rows read the same way (a code row also reads its current code), with a hint for what a
   click does (“Copies the code”). Copy Username, Copy Password, Copy code, Open Website and “Fill into *app*”
   are its actions. The status dot in the footer always reads the sync state and server.
@@ -27,7 +28,7 @@ with the `accessibility` label.
 |---|---|
 | Filter the vault list | ⌘F |
 | Find items or run commands | ⇧⌘Space |
-| Move through items | ↑ / ↓ in the item list |
+| Move through items | ↑ / ↓ in the item list (⇧ or ⌘ to select several, ⌘A for all) |
 | New login / secure note / folder | ⌘N / ⇧⌘N / ⌥⌘N |
 | Edit item | ⌘E |
 | Move to Trash | ⌘⌫ |

@@ -544,18 +544,17 @@ enum VaultSection: Hashable, CaseIterable {
     }
 }
 
-/// The vault sidebar, drawn by the app (SidebarAccordion.swift): groups fold open and closed like an accordion, and
-/// a click anywhere on a group's row opens or closes it. From the keyboard, ↑ and ↓ move between rows, → opens a
-/// group and ← closes it (or, on a row inside one, goes up to it); Space or Return opens or closes the row's group.
+/// The vault sidebar: a native source list, so VoiceOver reads it like Finder's sidebar ("outline", each row with
+/// its place, "collapsed"/"expanded" groups) and the keyboard works as it does there: ↑/↓ move, →/← open and close
+/// a group. `SidebarCalmSelection` gives it the quiet pill look Settings has.
 private struct Sidebar: View {
     @Environment(AppModel.self) private var model
     @Binding var section: SidebarSelection
 
     @AppStorage("sidebarTypesExpanded") private var typesExpanded = false
     @AppStorage("sidebarFoldersExpanded") private var foldersExpanded = true
-    /// Folders, shared vaults and shared folders that are closed (each starts open), by `SidebarEntry.key`.
+    /// Folders, shared vaults and shared folders that are closed (each starts open), by key.
     @State private var closed: Set<String> = []
-    @FocusState private var focused: Bool
 
     /// How many of `items` (the vault shown) a row stands for: counted in place, not copied out.
     private static func count(_ selection: SidebarSelection, in items: [VaultItem]) -> Int {
@@ -567,26 +566,26 @@ private struct Sidebar: View {
         Binding(get: { !closed.contains(key) }, set: { if $0 { closed.remove(key) } else { closed.insert(key) } })
     }
 
-    private func row(_ s: VaultSection, in items: [VaultItem], depth: Int = 0, expanded: Binding<Bool>? = nil) -> some View {
-        SidebarRow(depth: depth, expanded: expanded, selected: section == .section(s), action: { pick(.section(s)) }) {
-            SidebarLabel(s.title, symbol: s.symbol, tag: .section(s), count: Self.count(.section(s), in: items))
-        }
-        .sidebarContextMenu(model.sidebarActions(for: .section(s)), selection: .section(s))
-        .id(SidebarSelection.section(s))
+    /// The list's selection; picking a row goes through `pick`.
+    private var listSelection: Binding<SidebarSelection?> {
+        Binding(get: { section }, set: { if let new = $0 { pick(new) } })
+    }
+
+    private func row(_ s: VaultSection, in items: [VaultItem]) -> some View {
+        SidebarLabel(s.title, symbol: s.symbol, tag: .section(s), count: Self.count(.section(s), in: items))
+            .sidebarContextMenu(model.sidebarActions(for: .section(s)), selection: .section(s))
+            .tag(SidebarSelection.section(s))
     }
 
     private func tool(_ title: LocalizedStringKey, symbol: String, _ destination: SidebarSelection, count: Int? = nil) -> some View {
-        SidebarRow(selected: section == destination, action: { pick(destination) }) {
-            SidebarLabel(title, symbol: symbol, tag: destination, count: count)
-        }
-        .sidebarContextMenu(model.sidebarActions(for: destination), selection: destination)
-        .id(destination)
+        SidebarLabel(title, symbol: symbol, tag: destination, count: count)
+            .sidebarContextMenu(model.sidebarActions(for: destination), selection: destination)
+            .tag(destination)
     }
 
     /// A row picked. A vault with ⌘ held joins (or leaves) the vaults shown everywhere instead of opening; opening a
     /// vault the filter hides shows it again.
     private func pick(_ new: SidebarSelection) {
-        focused = true // the arrow keys carry on from the row clicked
         if let key = new.vaultKey {
             if NSEvent.modifierFlags.contains(.command) {
                 withAnimation(.snappy(duration: 0.25)) { model.toggleVault(key) }
@@ -600,161 +599,60 @@ private struct Sidebar: View {
         section = new
     }
 
-    // MARK: Keyboard
-
-    /// Every row on screen, top to bottom (the rows of a closed group left out), for the arrow keys.
-    private var entries: [SidebarEntry] {
-        var list: [SidebarEntry] = []
-        list.append(SidebarEntry(destination: .section(.all), expanded: $typesExpanded))
-        if typesExpanded { list += VaultSection.underAll.filter { model.showsNavigation(.section($0)) }.map { SidebarEntry(destination: .section($0), parent: .section(.all)) } }
-        if !model.visibleOrganizations.isEmpty {
-            list.append(SidebarEntry(destination: .myVault))
-            for org in model.visibleOrganizations {
-                let tree = FolderNode.tree(org.children)
-                let key = "org:" + org.id
-                list.append(SidebarEntry(destination: .organization(org.id), expanded: tree.isEmpty ? nil : open(key)))
-                if !tree.isEmpty, !closed.contains(key) { shared(tree, org: org, parent: .organization(org.id), into: &list) }
-            }
-        }
-        list += [SidebarSelection.sends, .codes, .generator, .toolLaunches, .access, .watchtower].filter { model.showsNavigation($0) }.map { SidebarEntry(destination: $0) }
-        let folders = FolderNode.tree(model.visibleFolders)
-        list.append(SidebarEntry(destination: .folders, expanded: folders.isEmpty ? nil : $foldersExpanded))
-        if !folders.isEmpty, foldersExpanded { own(folders, parent: .folders, into: &list) }
-        list += [SidebarEntry(destination: .section(.archive)), SidebarEntry(destination: .section(.trash))]
-        return list
-    }
-
-    private func own(_ nodes: [FolderNode], parent: SidebarSelection, into list: inout [SidebarEntry]) {
-        for node in nodes {
-            let key = "folder:" + node.path
-            list.append(SidebarEntry(destination: .folder(node.path), parent: parent,
-                                     expanded: node.children.isEmpty ? nil : open(key)))
-            if !node.children.isEmpty, !closed.contains(key) { own(node.children, parent: .folder(node.path), into: &list) }
-        }
-    }
-
-    private func shared(_ nodes: [FolderNode], org: Grouping, parent: SidebarSelection, into list: inout [SidebarEntry]) {
-        for node in nodes {
-            let key = "collection:\(org.id):\(node.path)"
-            // A level that's only part of other names can't be picked; its folders still can, under the row above it.
-            let destination = node.folderIds.first.map(SidebarSelection.collection)
-            if let destination {
-                list.append(SidebarEntry(destination: destination, parent: parent,
-                                         expanded: node.children.isEmpty ? nil : open(key)))
-            }
-            if !node.children.isEmpty, !closed.contains(key) {
-                shared(node.children, org: org, parent: destination ?? parent, into: &list)
-            }
-        }
-    }
-
-    private func move(_ step: Int, scroll: ScrollViewProxy) -> KeyPress.Result {
-        let list = entries
-        guard !list.isEmpty else { return .ignored }
-        let index = list.firstIndex { $0.destination == section }
-        let next = index.map { min(max($0 + step, 0), list.count - 1) } ?? 0
-        guard next != index else { return .handled }
-        go(to: list[next].destination, scroll: scroll)
-        return .handled
-    }
-
-    private func go(to destination: SidebarSelection, scroll: ScrollViewProxy) {
-        pick(destination)
-        withAnimation(.easeOut(duration: 0.15)) { scroll.scrollTo(destination) }
-    }
-
-    /// → opens the row's group; ← closes it, or goes up to the group a row is in.
-    private func disclose(_ open: Bool, scroll: ScrollViewProxy) -> KeyPress.Result {
-        guard let entry = entries.first(where: { $0.destination == section }) else { return .ignored }
-        if let expanded = entry.expanded, expanded.wrappedValue != open {
-            withAnimation(SidebarMotion.animation) { expanded.wrappedValue = open }
-        } else if !open, let parent = entry.parent {
-            go(to: parent, scroll: scroll)
-        }
-        return .handled
-    }
-
-    private func toggle() -> KeyPress.Result {
-        guard let expanded = entries.first(where: { $0.destination == section })?.expanded else { return .ignored }
-        withAnimation(SidebarMotion.animation) { expanded.wrappedValue.toggle() }
-        return .handled
-    }
-
-    // MARK: Rows
-
     var body: some View {
         let folders = FolderNode.tree(model.visibleFolders)
         // The vault shown, worked out once for every row's count (with a vault filter on, it's a filtered copy).
         let items = model.vaultItems
         let count = { (selection: SidebarSelection) in Self.count(selection, in: items) }
-        ScrollViewReader { scroll in
-            ScrollView {
-                VStack(alignment: .leading, spacing: SidebarRow<EmptyView>.gap) {
-                    SidebarHeading(title: "Items")
-                    // All Items, with its narrower views folded under it (closed at first: the sidebar stays short).
-                    // A row and its fold sit together: the fold brings its own gap, so the stack's spacing would
-                    // double it (and leave one under a closed group).
-                    VStack(spacing: 0) {
-                        row(.all, in: items, expanded: $typesExpanded)
-                        SidebarFold(expanded: typesExpanded) {
-                            ForEach(VaultSection.underAll.filter { model.showsNavigation(.section($0)) }, id: \.self) { row($0, in: items, depth: 1) }
-                        }
-                    }
-                    // Where items live: your own vault, then each shared vault (opening onto its shared folders). A
-                    // click opens one; ⌘-click shows it alongside the others everywhere. Vaults the filter hides are
-                    // dimmed.
-                    if !model.visibleOrganizations.isEmpty {
-                        SidebarHeading(title: "Vaults")
-                        tool("My vault", symbol: "person", .myVault, count: count(.myVault))
-                            .opacity(model.vaultShown(AppModel.VaultFilter.personalKey) ? 1 : 0.45)
-                        ForEach(model.visibleOrganizations) { org in
-                            SharedVaultRow(org: org, section: section, pick: pick, count: count, open: open)
-                                .opacity(model.vaultShown(org.id) ? 1 : 0.45)
-                        }
-                    }
-                    // Things to do with the vault, rather than kinds of items in it.
-                    SidebarHeading(title: "Utilities")
-                    tool("Send", symbol: "paperplane", .sends, count: model.sends.count)
-                    tool("One-Time Codes", symbol: "clock.badge.checkmark", .codes,
-                         count: items.count(where: { !$0.isDeleted && !$0.isArchived && $0.totp != nil }))
-                    tool("Generator", symbol: "dice", .generator)
-                    if model.showsAPIKeyTools { tool("Secrets", symbol: "terminal", .toolLaunches) }
-                    tool("Access", symbol: "checkmark.shield", .access)
-                    tool("Watchtower", symbol: "checkmark.shield", .watchtower, count: model.watchtowerIssueCount)
-                    // Your own ways of sorting items, and items set aside: kept (Archive) or on their way out (Trash).
-                    SidebarHeading(title: "Manage")
-                    VStack(spacing: 0) {
-                        SidebarRow(expanded: folders.isEmpty ? nil : $foldersExpanded, selected: section == .folders,
-                                   action: { pick(.folders) }) {
-                            SidebarLabel("My Folders", symbol: "folder")
-                        }
-                        .sidebarContextMenu(model.sidebarActions(for: .folders), selection: .folders)
-                        .id(SidebarSelection.folders)
-                        if !folders.isEmpty {
-                            SidebarFold(expanded: foldersExpanded) {
-                                ForEach(folders) {
-                                    FolderRow(node: $0, depth: 1, section: section, pick: pick, count: count, open: open)
-                                }
-                            }
-                        }
-                    }
-                    row(.archive, in: items)
-                    row(.trash, in: items)
+        List(selection: listSelection) {
+            Section("Items") {
+                // All Items, with its narrower views folded under it (closed at first: the sidebar stays short).
+                DisclosureGroup(isExpanded: $typesExpanded) {
+                    ForEach(VaultSection.underAll.filter { model.showsNavigation(.section($0)) }, id: \.self) { row($0, in: items) }
+                } label: {
+                    row(.all, in: items)
                 }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 8)
             }
-            .focusable()
-            .focused($focused)
-            .focusEffectDisabled()
-            .accessibilityIdentifier("sidebar")
-            .onKeyPress(.downArrow) { move(1, scroll: scroll) }
-            .onKeyPress(.upArrow) { move(-1, scroll: scroll) }
-            .onKeyPress(.rightArrow) { disclose(true, scroll: scroll) }
-            .onKeyPress(.leftArrow) { disclose(false, scroll: scroll) }
-            .onKeyPress(.space) { toggle() }
-            .onKeyPress(.return) { toggle() }
+            // Where items live: your own vault, then each shared vault (opening onto its shared folders). A click
+            // opens one; ⌘-click shows it alongside the others everywhere. Vaults the filter hides are dimmed.
+            if !model.visibleOrganizations.isEmpty {
+                Section("Vaults") {
+                    tool("My vault", symbol: "person", .myVault, count: count(.myVault))
+                        .opacity(model.vaultShown(AppModel.VaultFilter.personalKey) ? 1 : 0.45)
+                    ForEach(model.visibleOrganizations) { org in
+                        SharedVaultRow(org: org, count: count, open: open)
+                    }
+                }
+            }
+            // Things to do with the vault, rather than kinds of items in it.
+            Section("Utilities") {
+                tool("Send", symbol: "paperplane", .sends, count: model.sends.count)
+                tool("One-Time Codes", symbol: "clock.badge.checkmark", .codes,
+                     count: items.count(where: { !$0.isDeleted && !$0.isArchived && $0.totp != nil }))
+                tool("Generator", symbol: "dice", .generator)
+                if model.showsAPIKeyTools { tool("Secrets", symbol: "terminal", .toolLaunches) }
+                tool("Access", symbol: "checkmark.shield", .access)
+                tool("Watchtower", symbol: "checkmark.shield", .watchtower, count: model.watchtowerIssueCount)
+            }
+            // Your own ways of sorting items, and items set aside: kept (Archive) or on their way out (Trash).
+            Section("Manage") {
+                if folders.isEmpty {
+                    tool("My Folders", symbol: "folder", .folders)
+                } else {
+                    DisclosureGroup(isExpanded: $foldersExpanded) {
+                        ForEach(folders) { FolderRow(node: $0, count: count, open: open) }
+                    } label: {
+                        tool("My Folders", symbol: "folder", .folders)
+                    }
+                }
+                row(.archive, in: items)
+                row(.trash, in: items)
+            }
         }
+        .listStyle(.sidebar)
+        .background(SidebarCalmSelection())
+        .scrollContentBackground(.hidden)
+        .accessibilityIdentifier("sidebar")
         .thinScroller() // the app's slim scroller, not the system's wide track
         .environment(\.sidebarCurrent, section)
         // Switching accounts or vaults: sections and counts move rather than jump.
@@ -762,13 +660,6 @@ private struct Sidebar: View {
         .animation(.snappy(duration: 0.3), value: model.vaultFilter)
         .safeAreaInset(edge: .bottom) { SidebarAccountCard().padding(10) }
     }
-}
-
-/// One row the arrow keys can land on: where it goes, the group it's in, and its own group's open state.
-private struct SidebarEntry {
-    let destination: SidebarSelection
-    var parent: SidebarSelection?
-    var expanded: Binding<Bool>?
 }
 
 /// Who's signed in, where, and how fresh the vault is — with sync and lock at hand. A click opens the account
@@ -1117,28 +1008,22 @@ private struct SyncStatusText: View {
 private struct SharedVaultRow: View {
     @Environment(AppModel.self) private var model
     let org: Grouping
-    let section: SidebarSelection
-    let pick: (SidebarSelection) -> Void
     let count: (SidebarSelection) -> Int
     let open: (String) -> Binding<Bool>
 
     var body: some View {
         let tree = FolderNode.tree(org.children)
         let destination = SidebarSelection.organization(org.id)
-        let expanded = open("org:" + org.id)
-        VStack(spacing: 0) {
-            SidebarRow(expanded: tree.isEmpty ? nil : expanded, selected: section == destination, action: { pick(destination) }) {
-                SidebarLabel(verbatim: org.name, symbol: "building.2", tag: destination, count: count(destination))
-            }
+        let label = SidebarLabel(verbatim: org.name, symbol: "building.2", tag: destination, count: count(destination))
             .sidebarContextMenu(model.sidebarActions(for: destination, name: org.name, organization: org), selection: destination)
-            .id(destination)
-            if !tree.isEmpty {
-                SidebarFold(expanded: expanded.wrappedValue) {
-                    ForEach(tree) {
-                        SharedFolderRow(node: $0, org: org, depth: 1, section: section, pick: pick, count: count, open: open)
-                    }
-                }
-            }
+            .opacity(model.vaultShown(org.id) ? 1 : 0.45)
+            .tag(destination)
+        if tree.isEmpty {
+            label
+        } else {
+            DisclosureGroup(isExpanded: open("org:" + org.id)) {
+                ForEach(tree) { SharedFolderRow(node: $0, org: org, count: count, open: open) }
+            } label: { label }
         }
     }
 }
@@ -1149,39 +1034,29 @@ private struct SharedFolderRow: View {
     @Environment(AppModel.self) private var model
     let node: FolderNode
     let org: Grouping
-    let depth: Int
-    let section: SidebarSelection
-    let pick: (SidebarSelection) -> Void
     let count: (SidebarSelection) -> Int
     let open: (String) -> Binding<Bool>
 
+    @ViewBuilder private var label: some View {
+        if let id = node.folderIds.first {
+            let destination = SidebarSelection.collection(id)
+            SidebarLabel(verbatim: node.name, symbol: "rectangle.stack", tag: destination, count: count(destination))
+                .sidebarContextMenu(model.sidebarActions(for: destination, name: node.name, organization: org,
+                                                         collection: org.children.first { $0.id == id }), selection: destination)
+                .tag(destination)
+        } else {
+            SidebarLabel(verbatim: node.name, symbol: "rectangle.stack")
+                .selectionDisabled()
+        }
+    }
+
     var body: some View {
-        let id = node.folderIds.first
-        let destination = id.map(SidebarSelection.collection)
-        let expanded = open("collection:\(org.id):\(node.path)")
-        VStack(spacing: 0) {
-            Group {
-                if let id, let destination {
-                    SidebarRow(depth: depth, expanded: node.children.isEmpty ? nil : expanded,
-                               selected: section == destination, action: { pick(destination) }) {
-                        SidebarLabel(verbatim: node.name, symbol: "rectangle.stack", tag: destination, count: count(destination))
-                    }
-                    .sidebarContextMenu(model.sidebarActions(for: destination, name: node.name, organization: org,
-                                                             collection: org.children.first { $0.id == id }), selection: destination)
-                    .id(destination)
-                } else {
-                    SidebarRow(depth: depth, expanded: node.children.isEmpty ? nil : expanded) {
-                        SidebarLabel(verbatim: node.name, symbol: "rectangle.stack")
-                    }
-                }
-            }
-            if !node.children.isEmpty {
-                SidebarFold(expanded: expanded.wrappedValue) {
-                    ForEach(node.children) {
-                        SharedFolderRow(node: $0, org: org, depth: depth + 1, section: section, pick: pick, count: count, open: open)
-                    }
-                }
-            }
+        if node.children.isEmpty {
+            label
+        } else {
+            DisclosureGroup(isExpanded: open("collection:\(org.id):\(node.path)")) {
+                ForEach(node.children) { SharedFolderRow(node: $0, org: org, count: count, open: open) }
+            } label: { label }
         }
     }
 }
@@ -1190,36 +1065,31 @@ private struct SharedFolderRow: View {
 private struct FolderRow: View {
     @Environment(AppModel.self) private var model
     let node: FolderNode
-    let depth: Int
-    let section: SidebarSelection
-    let pick: (SidebarSelection) -> Void
     let count: (SidebarSelection) -> Int
     let open: (String) -> Binding<Bool>
     @State private var targeted = false
 
-    var body: some View {
+    private var label: some View {
         let destination = SidebarSelection.folder(node.path)
-        let expanded = open("folder:" + node.path)
-        VStack(spacing: 0) {
-            SidebarRow(depth: depth, expanded: node.children.isEmpty ? nil : expanded, selected: section == destination,
-                       dropTargeted: targeted, action: { pick(destination) }) {
-                SidebarLabel(verbatim: node.name, symbol: node.folderIds.isEmpty ? "folder.badge.questionmark" : "folder",
-                             tag: destination, count: count(destination))
-            }
+        return SidebarLabel(verbatim: node.name, symbol: node.folderIds.isEmpty ? "folder.badge.questionmark" : "folder",
+                            tag: destination, count: count(destination))
             .sidebarContextMenu(model.sidebarActions(for: destination), selection: destination)
+            .background(targeted ? Color.brand.opacity(0.18) : .clear, in: .rect(cornerRadius: 8, style: .continuous))
             .dropDestination(for: String.self) { ids, _ in
                 guard !node.folderIds.isEmpty else { return false }
                 Task { await model.move(itemIDs: ids, toFolderIn: node.folderIds) }
                 return true
             } isTargeted: { targeted = $0 }
-            .id(destination)
-            if !node.children.isEmpty {
-                SidebarFold(expanded: expanded.wrappedValue) {
-                    ForEach(node.children) {
-                        FolderRow(node: $0, depth: depth + 1, section: section, pick: pick, count: count, open: open)
-                    }
-                }
-            }
+            .tag(destination)
+    }
+
+    var body: some View {
+        if node.children.isEmpty {
+            label
+        } else {
+            DisclosureGroup(isExpanded: open("folder:" + node.path)) {
+                ForEach(node.children) { FolderRow(node: $0, count: count, open: open) }
+            } label: { label }
         }
     }
 }
@@ -2387,6 +2257,24 @@ private struct SectionHeader: View {
     }
 }
 
+/// Sits in each vault-list row's background and turns off the AppKit table's own selection fill and background,
+/// so the row's card shows the selection (as before) while VoiceOver still hears a native table.
+private struct TableChrome: NSViewRepresentable {
+    final class Probe: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            var view = superview
+            while let current = view, !(current is NSTableView) { view = current.superview }
+            guard let table = view as? NSTableView else { return }
+            if table.selectionHighlightStyle != .none { table.selectionHighlightStyle = .none }
+            if table.backgroundColor != .clear { table.backgroundColor = .clear }
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ nsView: Probe, context: Context) {}
+}
+
 private struct ItemColumn: View {
     let items: [VaultItem]
     /// The Trash: a note on when its items go for good.
@@ -2406,29 +2294,19 @@ private struct ItemColumn: View {
         model.multiSelection.isEmpty ? item.id == selection : model.multiSelection.contains(item.id)
     }
 
-    /// A click: plain selects one; ⌘ adds or removes; ⇧ extends from the selected item in list order.
-    private func click(_ item: VaultItem, ordered: [VaultItem]) {
-        let flags = NSEvent.modifierFlags
-        if flags.contains(.command) {
-            var picked = model.multiSelection.isEmpty ? Set(selection.map { [$0] } ?? []) : model.multiSelection
-            if picked.contains(item.id) { picked.remove(item.id) } else { picked.insert(item.id) }
-            withAnimation(.snappy(duration: 0.2)) { model.multiSelection = picked.count > 1 ? picked : [] }
-            if picked.count <= 1 { selection = picked.first ?? item.id }
-        } else if flags.contains(.shift), let anchor = selection, let a = ordered.firstIndex(where: { $0.id == anchor }),
-                  let b = ordered.firstIndex(where: { $0.id == item.id }), a != b {
-            withAnimation(.snappy(duration: 0.2)) { model.multiSelection = Set(ordered[min(a, b)...max(a, b)].map(\.id)) }
-        } else {
-            if !model.multiSelection.isEmpty { withAnimation(.snappy(duration: 0.2)) { model.multiSelection = [] } }
-            selection = item.id
+    /// The table's selection: one item is `selection` (the detail pane shows it); several are the multi-selection.
+    /// Clicking, ⌘/⇧-clicking, the arrow keys, Home/End, Page Up/Down and ⌘A all come from the native table.
+    private var tableSelection: Binding<Set<VaultItem.ID>> {
+        Binding {
+            model.multiSelection.isEmpty ? Set(selection.map { [$0] } ?? []) : model.multiSelection
+        } set: { picked in
+            if picked.count > 1 {
+                withAnimation(.snappy(duration: 0.2)) { model.multiSelection = picked }
+            } else if let only = picked.first {
+                if !model.multiSelection.isEmpty { withAnimation(.snappy(duration: 0.2)) { model.multiSelection = [] } }
+                selection = only
+            } // a click on empty space keeps the item that's open
         }
-    }
-
-    private func step(_ delta: Int, _ proxy: ScrollViewProxy) {
-        guard !items.isEmpty else { return }
-        let current = items.firstIndex { $0.id == selection } ?? (delta > 0 ? -1 : items.count)
-        let next = items[min(max(current + delta, 0), items.count - 1)].id
-        selection = next
-        proxy.scrollTo(next)
     }
 
     var body: some View {
@@ -2475,51 +2353,37 @@ private struct ItemColumn: View {
 
             if isTrash, !items.isEmpty { TrashNotice(items: items) }
 
-            ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 6) {
-                    // A–Z (then #) by title, or by month by date. One flat run, headers in line with the rows: with a
-                    // ForEach per section, a row whose item moved to another section (renamed "Arm…" → "Oracle…")
-                    // kept drawing its old self.
-                    ForEach(ListLine.lines(ItemSort.sections(items, by: order))) { line in
-                        switch line {
-                        case .header(let title):
-                            SectionHeader(title: title)
-                        case .item(let item):
+            // A native table, so VoiceOver reads it like Mail's message list or Finder's list view: "table", then
+            // each item as the arrow keys select it. The rows still draw their own selected card (`TableChrome`).
+            List(selection: tableSelection) {
+                // A–Z (then #) by title, or by month by date.
+                ForEach(ItemSort.sections(items, by: order), id: \.title) { section in
+                    Section {
+                        ForEach(section.items) { item in
                             ItemRow(item: item, isSelected: picked(item), highlight: query)
                                 .modifier(ArrivalPop(arrived: model.arrivedID == item.id))
-                                .onTapGesture { click(item, ordered: items) } // the sections run in the list's own order
                                 .accessibilityElement(children: .combine)
-                                .accessibilityAddTraits(item.id == selection ? [.isButton, .isSelected] : .isButton)
-                                .accessibilityAction { selection = item.id }
                                 .draggable(item.id) { ItemRow(item: item, isSelected: true).frame(width: 260) }
                                 .appContextMenu(model.itemContextActions(item))
-                                // Trashed, archived or deleted: the row slips out; restored ones fade back in.
-                                .transition(.asymmetric(insertion: .opacity,
-                                                        removal: .opacity.combined(with: .scale(scale: 0.96)).combined(with: .move(edge: .leading))))
+                                .listRowInsets(EdgeInsets(top: 3, leading: 6, bottom: 3, trailing: 6))
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(TableChrome())
                         }
+                    } header: {
+                        SectionHeader(title: section.title)
                     }
+                    .listSectionSeparator(.hidden)
                 }
-                .padding(6)
-                .id(listID) // another section: only the rows crossfade; the panel, filter and sort stay
-                .transition(.opacity)
             }
-            // ↑/↓ move the selection; the filter field hands focus here with ↓ too.
-            .focusable()
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 1)
+            // ↑/↓ come from the table; the filter field hands focus here with ↓ too.
             .focused($listFocused)
-            .focusEffectDisabled()
-            .onKeyPress(.downArrow) { step(1, proxy); return .handled }
-            .onKeyPress(.upArrow) { step(-1, proxy); return .handled }
             .onKeyPress(.escape) {
                 guard !model.multiSelection.isEmpty else { return .ignored }
                 withAnimation(.snappy(duration: 0.2)) { model.multiSelection = [] }
                 return .handled
-            }
-            .onKeyPress(characters: ["a"], phases: .down) { press in
-                guard press.modifiers.contains(.command), items.count > 1 else { return .ignored }
-                withAnimation(.snappy(duration: 0.2)) { model.multiSelection = Set(items.map(\.id)) }
-                return .handled
-            }
             }
             .thinScroller() // the app's slim scroller: on hover and while scrolling
             .background(Color.panel, in: .rect(cornerRadius: 18, style: .continuous))

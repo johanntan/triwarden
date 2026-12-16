@@ -438,6 +438,22 @@ private struct GeneralSettings: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
+            Section {
+                Toggle("Use standard macOS lists", isOn: Binding(
+                    get: { AssistiveTech.shared.assistiveTechRunning || AssistiveTech.shared.userPrefersSystemLists },
+                    set: { AssistiveTech.shared.userPrefersSystemLists = $0 }))
+                    .disabled(AssistiveTech.shared.assistiveTechRunning)
+            } footer: {
+                Group {
+                    if AssistiveTech.shared.assistiveTechRunning {
+                        Text("On while VoiceOver or Switch Control is running, so the item list reads as a table and the sidebar as an outline.")
+                    } else {
+                        Text("Shows the item list and sidebar the way Mail and Finder do. They turn on by themselves while VoiceOver or Switch Control is running. Groups open with the standard arrow and some animations are simpler.")
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            }
+
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)

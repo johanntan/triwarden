@@ -687,6 +687,24 @@ private struct Sidebar: View {
         // The vault shown, worked out once for every row's count (with a vault filter on, it's a filtered copy).
         let items = model.vaultItems
         let count = { (selection: SidebarSelection) in Self.count(selection, in: items) }
+        Group {
+            // VoiceOver or Switch Control running (or the user's choice): a standard source list. See AssistiveTech.
+            if AssistiveTech.shared.prefersNativeLists {
+                nativeList(folders: folders, items: items, count: count)
+            } else {
+                drawnList(folders: folders, items: items, count: count)
+            }
+        }
+        .thinScroller() // the app's slim scroller, not the system's wide track
+        .environment(\.sidebarCurrent, section)
+        // Switching accounts or vaults: sections and counts move rather than jump.
+        .animation(.snappy(duration: 0.3), value: model.focusedAccountID)
+        .animation(.snappy(duration: 0.3), value: model.vaultFilter)
+        .safeAreaInset(edge: .bottom) { SidebarAccountCard().padding(10) }
+    }
+
+    /// The app's own sidebar: groups fold like an accordion (SidebarAccordion.swift).
+    private func drawnList(folders: [FolderNode], items: [VaultItem], count: @escaping (SidebarSelection) -> Int) -> some View {
         ScrollViewReader { scroll in
             ScrollView {
                 VStack(alignment: .leading, spacing: SidebarRow<EmptyView>.gap) {
@@ -755,12 +773,78 @@ private struct Sidebar: View {
             .onKeyPress(.space) { toggle() }
             .onKeyPress(.return) { toggle() }
         }
-        .thinScroller() // the app's slim scroller, not the system's wide track
-        .environment(\.sidebarCurrent, section)
-        // Switching accounts or vaults: sections and counts move rather than jump.
-        .animation(.snappy(duration: 0.3), value: model.focusedAccountID)
-        .animation(.snappy(duration: 0.3), value: model.vaultFilter)
-        .safeAreaInset(edge: .bottom) { SidebarAccountCard().padding(10) }
+    }
+
+    // MARK: Standard list
+
+    /// The list's selection; picking a row goes through `pick`.
+    private var listSelection: Binding<SidebarSelection?> {
+        Binding(get: { section }, set: { if let new = $0 { pick(new) } })
+    }
+
+    private func nativeRow(_ s: VaultSection, in items: [VaultItem]) -> some View {
+        SidebarLabel(s.title, symbol: s.symbol, tag: .section(s), count: Self.count(.section(s), in: items))
+            .accessibilityElement(children: .combine) // "Favorites, 14" as one, as in the drawn sidebar
+            .sidebarContextMenu(model.sidebarActions(for: .section(s)), selection: .section(s))
+            .tag(SidebarSelection.section(s))
+    }
+
+    private func nativeTool(_ title: LocalizedStringKey, symbol: String, _ destination: SidebarSelection, count: Int? = nil) -> some View {
+        SidebarLabel(title, symbol: symbol, tag: destination, count: count)
+            .accessibilityElement(children: .combine) // "Favorites, 14" as one, as in the drawn sidebar
+            .sidebarContextMenu(model.sidebarActions(for: destination), selection: destination)
+            .tag(destination)
+    }
+
+    /// A standard source list, which VoiceOver reads like Finder's sidebar ("outline", each row with its place,
+    /// "collapsed"/"expanded" groups); ↑/↓ move and →/← open and close a group, as there. `SidebarCalmSelection`
+    /// gives it the quiet pill Settings has. The same rows, sections and groups as the drawn sidebar.
+    private func nativeList(folders: [FolderNode], items: [VaultItem], count: @escaping (SidebarSelection) -> Int) -> some View {
+        List(selection: listSelection) {
+            Section("Items") {
+                DisclosureGroup(isExpanded: $typesExpanded) {
+                    ForEach(VaultSection.underAll.filter { model.showsNavigation(.section($0)) }, id: \.self) { nativeRow($0, in: items) }
+                } label: {
+                    nativeRow(.all, in: items)
+                }
+            }
+            if !model.visibleOrganizations.isEmpty {
+                Section("Vaults") {
+                    nativeTool("My vault", symbol: "person", .myVault, count: count(.myVault))
+                        .opacity(model.vaultShown(AppModel.VaultFilter.personalKey) ? 1 : 0.45)
+                    ForEach(model.visibleOrganizations) { org in
+                        NativeSharedVaultRow(org: org, count: count, open: open)
+                    }
+                }
+            }
+            Section("Utilities") {
+                nativeTool("Send", symbol: "paperplane", .sends, count: model.sends.count)
+                nativeTool("One-Time Codes", symbol: "clock.badge.checkmark", .codes,
+                           count: items.count(where: { !$0.isDeleted && !$0.isArchived && $0.totp != nil }))
+                nativeTool("Generator", symbol: "dice", .generator)
+                if model.showsAPIKeyTools { nativeTool("Secrets", symbol: "terminal", .toolLaunches) }
+                nativeTool("Access", symbol: "checkmark.shield", .access)
+                nativeTool("Watchtower", symbol: "checkmark.shield", .watchtower, count: model.watchtowerIssueCount)
+            }
+            Section("Manage") {
+                if folders.isEmpty {
+                    nativeTool("My Folders", symbol: "folder", .folders)
+                } else {
+                    DisclosureGroup(isExpanded: $foldersExpanded) {
+                        ForEach(folders) { NativeFolderRow(node: $0, count: count, open: open) }
+                    } label: {
+                        nativeTool("My Folders", symbol: "folder", .folders)
+                    }
+                }
+                nativeRow(.archive, in: items)
+                nativeRow(.trash, in: items)
+            }
+        }
+        .listStyle(.sidebar)
+        .modifier(NoListAnimation())
+        .background(SidebarCalmSelection())
+        .scrollContentBackground(.hidden)
+        .accessibilityIdentifier("sidebar")
     }
 }
 
@@ -1220,6 +1304,99 @@ private struct FolderRow: View {
                     }
                 }
             }
+        }
+    }
+}
+
+/// A shared vault in the standard sidebar, with its shared folders under it.
+private struct NativeSharedVaultRow: View {
+    @Environment(AppModel.self) private var model
+    let org: Grouping
+    let count: (SidebarSelection) -> Int
+    let open: (String) -> Binding<Bool>
+
+    var body: some View {
+        let tree = FolderNode.tree(org.children)
+        let destination = SidebarSelection.organization(org.id)
+        let label = SidebarLabel(verbatim: org.name, symbol: "building.2", tag: destination, count: count(destination))
+            .accessibilityElement(children: .combine) // "Favorites, 14" as one, as in the drawn sidebar
+            .sidebarContextMenu(model.sidebarActions(for: destination, name: org.name, organization: org), selection: destination)
+            .opacity(model.vaultShown(org.id) ? 1 : 0.45)
+            .tag(destination)
+        if tree.isEmpty {
+            label
+        } else {
+            DisclosureGroup(isExpanded: open("org:" + org.id)) {
+                ForEach(tree) { NativeSharedFolderRow(node: $0, org: org, count: count, open: open) }
+            } label: { label }
+        }
+    }
+}
+
+/// A shared folder in the standard sidebar. A level that's only part of others' names can't be selected.
+private struct NativeSharedFolderRow: View {
+    @Environment(AppModel.self) private var model
+    let node: FolderNode
+    let org: Grouping
+    let count: (SidebarSelection) -> Int
+    let open: (String) -> Binding<Bool>
+
+    @ViewBuilder private var label: some View {
+        if let id = node.folderIds.first {
+            let destination = SidebarSelection.collection(id)
+            SidebarLabel(verbatim: node.name, symbol: "rectangle.stack", tag: destination, count: count(destination))
+                .accessibilityElement(children: .combine) // "Favorites, 14" as one, as in the drawn sidebar
+                .sidebarContextMenu(model.sidebarActions(for: destination, name: node.name, organization: org,
+                                                         collection: org.children.first { $0.id == id }), selection: destination)
+                .tag(destination)
+        } else {
+            SidebarLabel(verbatim: node.name, symbol: "rectangle.stack")
+                .accessibilityElement(children: .combine)
+                .selectionDisabled()
+        }
+    }
+
+    var body: some View {
+        if node.children.isEmpty {
+            label
+        } else {
+            DisclosureGroup(isExpanded: open("collection:\(org.id):\(node.path)")) {
+                ForEach(node.children) { NativeSharedFolderRow(node: $0, org: org, count: count, open: open) }
+            } label: { label }
+        }
+    }
+}
+
+/// One of your folders in the standard sidebar; items dropped on a real folder move into it.
+private struct NativeFolderRow: View {
+    @Environment(AppModel.self) private var model
+    let node: FolderNode
+    let count: (SidebarSelection) -> Int
+    let open: (String) -> Binding<Bool>
+    @State private var targeted = false
+
+    private var label: some View {
+        let destination = SidebarSelection.folder(node.path)
+        return SidebarLabel(verbatim: node.name, symbol: node.folderIds.isEmpty ? "folder.badge.questionmark" : "folder",
+                            tag: destination, count: count(destination))
+            .accessibilityElement(children: .combine) // "Favorites, 14" as one, as in the drawn sidebar
+            .sidebarContextMenu(model.sidebarActions(for: destination), selection: destination)
+            .background(targeted ? Color.brand.opacity(0.18) : .clear, in: .rect(cornerRadius: 8, style: .continuous))
+            .dropDestination(for: String.self) { ids, _ in
+                guard !node.folderIds.isEmpty else { return false }
+                Task { await model.move(itemIDs: ids, toFolderIn: node.folderIds) }
+                return true
+            } isTargeted: { targeted = $0 }
+            .tag(destination)
+    }
+
+    var body: some View {
+        if node.children.isEmpty {
+            label
+        } else {
+            DisclosureGroup(isExpanded: open("folder:" + node.path)) {
+                ForEach(node.children) { NativeFolderRow(node: $0, count: count, open: open) }
+            } label: { label }
         }
     }
 }
@@ -2387,6 +2564,35 @@ private struct SectionHeader: View {
     }
 }
 
+/// The standard lists change without animation: rows, groups and selection switch at once, as in Finder with
+/// reduced motion. (The app's motion belongs to the drawn lists.)
+private struct NoListAnimation: ViewModifier {
+    func body(content: Content) -> some View {
+        content.transaction { transaction in
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
+    }
+}
+
+/// Sits in each standard-table row's background and turns off the AppKit table's own selection fill and background,
+/// so the row's card shows the selection (as in the drawn list) while VoiceOver still hears a native table.
+private struct TableChrome: NSViewRepresentable {
+    final class Probe: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            var view = superview
+            while let current = view, !(current is NSTableView) { view = current.superview }
+            guard let table = view as? NSTableView else { return }
+            if table.selectionHighlightStyle != .none { table.selectionHighlightStyle = .none }
+            if table.backgroundColor != .clear { table.backgroundColor = .clear }
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ nsView: Probe, context: Context) {}
+}
+
 private struct ItemColumn: View {
     let items: [VaultItem]
     /// The Trash: a note on when its items go for good.
@@ -2401,6 +2607,8 @@ private struct ItemColumn: View {
     @Environment(AppModel.self) private var model
     @FocusState private var filterFocused: Bool
     @FocusState private var listFocused: Bool
+    /// The list had the keyboard focus last time it changed (to hand it on when the lists are swapped).
+    @State private var listHadFocus = false
 
     private func picked(_ item: VaultItem) -> Bool {
         model.multiSelection.isEmpty ? item.id == selection : model.multiSelection.contains(item.id)
@@ -2429,6 +2637,106 @@ private struct ItemColumn: View {
         let next = items[min(max(current + delta, 0), items.count - 1)].id
         selection = next
         proxy.scrollTo(next)
+    }
+
+    /// The app's own list: rows slip out when trashed, and another section crossfades in.
+    private func drawnList(_ order: ItemSort) -> some View {
+        ScrollViewReader { proxy in
+        ScrollView {
+            LazyVStack(spacing: 6) {
+                // A–Z (then #) by title, or by month by date. One flat run, headers in line with the rows: with a
+                // ForEach per section, a row whose item moved to another section (renamed "Arm…" → "Oracle…")
+                // kept drawing its old self.
+                ForEach(ListLine.lines(ItemSort.sections(items, by: order))) { line in
+                    switch line {
+                    case .header(let title):
+                        SectionHeader(title: title)
+                    case .item(let item):
+                        ItemRow(item: item, isSelected: picked(item), highlight: query)
+                            .modifier(ArrivalPop(arrived: model.arrivedID == item.id))
+                            .onTapGesture { click(item, ordered: items) } // the sections run in the list's own order
+                            .accessibilityElement(children: .combine)
+                            .accessibilityAddTraits(item.id == selection ? [.isButton, .isSelected] : .isButton)
+                            .accessibilityAction { selection = item.id }
+                            .draggable(item.id) { ItemRow(item: item, isSelected: true).frame(width: 260) }
+                            .appContextMenu(model.itemContextActions(item))
+                            // Trashed, archived or deleted: the row slips out; restored ones fade back in.
+                            .transition(.asymmetric(insertion: .opacity,
+                                                    removal: .opacity.combined(with: .scale(scale: 0.96)).combined(with: .move(edge: .leading))))
+                    }
+                }
+            }
+            .padding(6)
+            .id(listID) // another section: only the rows crossfade; the panel, filter and sort stay
+            .transition(.opacity)
+        }
+        // ↑/↓ move the selection; the filter field hands focus here with ↓ too.
+        .focusable()
+        .focused($listFocused)
+        .focusEffectDisabled()
+        .onKeyPress(.downArrow) { step(1, proxy); return .handled }
+        .onKeyPress(.upArrow) { step(-1, proxy); return .handled }
+        .onKeyPress(.escape) {
+            guard !model.multiSelection.isEmpty else { return .ignored }
+            withAnimation(.snappy(duration: 0.2)) { model.multiSelection = [] }
+            return .handled
+        }
+        .onKeyPress(characters: ["a"], phases: .down) { press in
+            guard press.modifiers.contains(.command), items.count > 1 else { return .ignored }
+            withAnimation(.snappy(duration: 0.2)) { model.multiSelection = Set(items.map(\.id)) }
+            return .handled
+        }
+        }
+    }
+
+    /// The table's selection: one item is `selection` (the detail pane shows it); several are the multi-selection.
+    /// Clicking, ⌘/⇧-clicking, the arrow keys, Home/End, Page Up/Down and ⌘A all come from the table.
+    private var tableSelection: Binding<Set<VaultItem.ID>> {
+        Binding {
+            model.multiSelection.isEmpty ? Set(selection.map { [$0] } ?? []) : model.multiSelection
+        } set: { picked in
+            if picked.count > 1 {
+                model.multiSelection = picked
+            } else if let only = picked.first {
+                if !model.multiSelection.isEmpty { model.multiSelection = [] }
+                selection = only
+            } // a click on empty space keeps the item that's open
+        }
+    }
+
+    /// A standard table, which VoiceOver reads like Mail's message list: "table", then each item as the arrow keys
+    /// select it. The rows still draw their own selected card (`TableChrome`).
+    private func nativeList(_ order: ItemSort) -> some View {
+        List(selection: tableSelection) {
+            ForEach(ItemSort.sections(items, by: order), id: \.title) { section in
+                Section {
+                    ForEach(section.items) { item in
+                        ItemRow(item: item, isSelected: picked(item), highlight: query)
+                            .accessibilityElement(children: .combine)
+                            .draggable(item.id) { ItemRow(item: item, isSelected: true).frame(width: 260) }
+                            .appContextMenu(model.itemContextActions(item))
+                            .listRowInsets(EdgeInsets(top: 3, leading: 6, bottom: 3, trailing: 6))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(TableChrome())
+                    }
+                } header: {
+                    SectionHeader(title: section.title)
+                }
+                .listSectionSeparator(.hidden)
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .environment(\.defaultMinListRowHeight, 1)
+        .id(listID) // another section starts at the top
+        .modifier(NoListAnimation())
+        // ↑/↓ come from the table; the filter field hands focus here with ↓ too.
+        .focused($listFocused)
+        .onKeyPress(.escape) {
+            guard !model.multiSelection.isEmpty else { return .ignored }
+            withAnimation(.snappy(duration: 0.2)) { model.multiSelection = [] }
+            return .handled
+        }
     }
 
     var body: some View {
@@ -2475,52 +2783,15 @@ private struct ItemColumn: View {
 
             if isTrash, !items.isEmpty { TrashNotice(items: items) }
 
-            ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 6) {
-                    // A–Z (then #) by title, or by month by date. One flat run, headers in line with the rows: with a
-                    // ForEach per section, a row whose item moved to another section (renamed "Arm…" → "Oracle…")
-                    // kept drawing its old self.
-                    ForEach(ListLine.lines(ItemSort.sections(items, by: order))) { line in
-                        switch line {
-                        case .header(let title):
-                            SectionHeader(title: title)
-                        case .item(let item):
-                            ItemRow(item: item, isSelected: picked(item), highlight: query)
-                                .modifier(ArrivalPop(arrived: model.arrivedID == item.id))
-                                .onTapGesture { click(item, ordered: items) } // the sections run in the list's own order
-                                .accessibilityElement(children: .combine)
-                                .accessibilityAddTraits(item.id == selection ? [.isButton, .isSelected] : .isButton)
-                                .accessibilityAction { selection = item.id }
-                                .draggable(item.id) { ItemRow(item: item, isSelected: true).frame(width: 260) }
-                                .appContextMenu(model.itemContextActions(item))
-                                // Trashed, archived or deleted: the row slips out; restored ones fade back in.
-                                .transition(.asymmetric(insertion: .opacity,
-                                                        removal: .opacity.combined(with: .scale(scale: 0.96)).combined(with: .move(edge: .leading))))
-                        }
-                    }
-                }
-                .padding(6)
-                .id(listID) // another section: only the rows crossfade; the panel, filter and sort stay
-                .transition(.opacity)
+            Group {
+                // VoiceOver or Switch Control running (or the user's choice): a standard table. See AssistiveTech.
+                if AssistiveTech.shared.prefersNativeLists { nativeList(order) } else { drawnList(order) }
             }
-            // ↑/↓ move the selection; the filter field hands focus here with ↓ too.
-            .focusable()
-            .focused($listFocused)
-            .focusEffectDisabled()
-            .onKeyPress(.downArrow) { step(1, proxy); return .handled }
-            .onKeyPress(.upArrow) { step(-1, proxy); return .handled }
-            .onKeyPress(.escape) {
-                guard !model.multiSelection.isEmpty else { return .ignored }
-                withAnimation(.snappy(duration: 0.2)) { model.multiSelection = [] }
-                return .handled
+            .onChange(of: AssistiveTech.shared.prefersNativeLists) {
+                // The list was swapped under the keyboard focus: hand it to the new one.
+                if listHadFocus { Task { @MainActor in listFocused = true } }
             }
-            .onKeyPress(characters: ["a"], phases: .down) { press in
-                guard press.modifiers.contains(.command), items.count > 1 else { return .ignored }
-                withAnimation(.snappy(duration: 0.2)) { model.multiSelection = Set(items.map(\.id)) }
-                return .handled
-            }
-            }
+            .onChange(of: listFocused) { _, focused in listHadFocus = focused }
             .thinScroller() // the app's slim scroller: on hover and while scrolling
             .background(Color.panel, in: .rect(cornerRadius: 18, style: .continuous))
             .overlay {

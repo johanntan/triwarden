@@ -200,6 +200,10 @@ struct TriwardenApp: App {
             }
             CommandMenu("Item") {
                 let item = model.selectedItem
+                // Several items picked in the list (⇧↓, ⌘-click, ⌘A): Archive and Move to Trash act on all of them.
+                let picked = model.multiSelection.count > 1 ? model.items.filter { model.multiSelection.contains($0.id) } : []
+                let pickedIDs = picked.map(\.id)
+                let clearPicked = { model.multiSelection = [] }
                 Button("Edit") { if let item { model.guarded(item) { model.beginEditing(EditRequest(mode: .edit(item))) } } }
                     .keyboardShortcut("e", modifiers: .command)
                     .disabled(item?.isSupported != true || item?.isDeleted == true)
@@ -223,14 +227,23 @@ struct TriwardenApp: App {
                 Button("Toggle Favorite") { if let item { Task { await model.toggleFavorite(item) } } }
                     .keyboardShortcut("d", modifiers: .command)
                     .disabled(item?.isSupported != true || item?.isDeleted == true)
-                Button(item?.isArchived == true ? "Unarchive" : "Archive") {
-                    if let item { Task { await model.setArchived(item, !item.isArchived) } }
-                }
-                .keyboardShortcut("a", modifiers: [.command, .option])
-                .disabled(item?.isSupported != true || item?.isDeleted == true)
-                Button("Move to Trash…") { if let item { model.confirmTrash(item) } }
-                    .keyboardShortcut(.delete, modifiers: .command)
+                if !picked.isEmpty {
+                    Button("Archive \(picked.count) Items") { model.confirmBulk(.archive, pickedIDs, then: clearPicked) }
+                        .keyboardShortcut("a", modifiers: [.command, .option])
+                        .disabled(picked.contains { $0.isDeleted || $0.isArchived })
+                    Button("Move \(picked.count) Items to Trash…") { model.confirmBulk(.trash, pickedIDs, then: clearPicked) }
+                        .keyboardShortcut(.delete, modifiers: .command)
+                        .disabled(picked.contains(where: \.isDeleted))
+                } else {
+                    Button(item?.isArchived == true ? "Unarchive" : "Archive") {
+                        if let item { Task { await model.setArchived(item, !item.isArchived) } }
+                    }
+                    .keyboardShortcut("a", modifiers: [.command, .option])
                     .disabled(item?.isSupported != true || item?.isDeleted == true)
+                    Button("Move to Trash…") { if let item { model.confirmTrash(item) } }
+                        .keyboardShortcut(.delete, modifiers: .command)
+                        .disabled(item?.isSupported != true || item?.isDeleted == true)
+                }
             }
             CommandGroup(replacing: .help) {
                 Button("Triwarden Help") { model.showHelp() }

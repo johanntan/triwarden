@@ -2652,6 +2652,16 @@ private struct ItemColumn: View {
         model.multiSelection.isEmpty ? item.id == selection : model.multiSelection.contains(item.id)
     }
 
+    /// Drops picked items that are no longer listed. One left is no longer a multi-selection: it becomes the item
+    /// that's open, as it would after ⌘-clicking the others away.
+    private func keepListedPicks(_ shown: [VaultItem.ID]) {
+        guard !model.multiSelection.isEmpty else { return }
+        let kept = model.multiSelection.intersection(shown)
+        guard kept != model.multiSelection else { return }
+        withAnimation(.snappy(duration: 0.2)) { model.multiSelection = kept.count > 1 ? kept : [] }
+        if kept.count == 1, let only = kept.first { selection = only }
+    }
+
     /// A click: plain selects one; ⌘ adds or removes; ⇧ extends from the selected item in list order.
     private func click(_ item: VaultItem, ordered: [VaultItem]) {
         let flags = NSEvent.modifierFlags
@@ -2871,6 +2881,11 @@ private struct ItemColumn: View {
         .animation(.snappy(duration: 0.25), value: model.hasSearchFilters)
         .onChange(of: model.hasSearchFilters) { _, on in if on { SearchFiltersTip().invalidate(reason: .actionPerformed) } }
         .onChange(of: items.isEmpty, initial: true) { _, empty in if !empty { Bench.markAfterCommit("vault-ready") } }
+        // The multi-selection only ever holds items on screen, so an action on it (the selection bar, a shortcut)
+        // can't reach items that are no longer listed. Another section or vault starts afresh, like Mail and Finder;
+        // a search, filter or trashed item keeps the picked items that are still listed.
+        .onChange(of: listID) { if !model.multiSelection.isEmpty { model.multiSelection = [] } }
+        .onChange(of: items.map(\.id), initial: true) { _, shown in keepListedPicks(shown) } // also on coming back
         // ⌘F, also when the list has only just appeared for it.
         .onChange(of: model.wantsSearchFocus, initial: true) { _, wants in
             guard wants else { return }

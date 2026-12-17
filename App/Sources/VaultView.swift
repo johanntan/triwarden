@@ -556,6 +556,8 @@ private struct Sidebar: View {
     /// Folders, shared vaults and shared folders that are closed (each starts open), by `SidebarEntry.key`.
     @State private var closed: Set<String> = []
     @FocusState private var focused: Bool
+    /// The row the standard list has just selected, until `section` catches up (see `listSelection`).
+    @State private var shownRow: SidebarSelection??
 
     /// How many of `items` (the vault shown) a row stands for: counted in place, not copied out.
     private static func count(_ selection: SidebarSelection, in items: [VaultItem]) -> Int {
@@ -586,9 +588,13 @@ private struct Sidebar: View {
     /// A row picked. A vault with ⌘ held joins (or leaves) the vaults shown everywhere instead of opening; opening a
     /// vault the filter hides shows it again.
     private func pick(_ new: SidebarSelection) {
+        pick(new, command: NSEvent.modifierFlags.contains(.command))
+    }
+
+    private func pick(_ new: SidebarSelection, command: Bool) {
         focused = true // the arrow keys carry on from the row clicked
         if let key = new.vaultKey {
-            if NSEvent.modifierFlags.contains(.command) {
+            if command {
                 withAnimation(.snappy(duration: 0.25)) { model.toggleVault(key) }
                 return
             }
@@ -777,15 +783,22 @@ private struct Sidebar: View {
 
     // MARK: Standard list
 
-    /// The list's selection; picking a row goes through `pick`.
+    /// The standard list's selection; picking a row goes through `pick`. The table selects (or, on ⌘-click,
+    /// deselects) a row before anything else hears of it, so when that doesn't open a page (⌘ added or removed a
+    /// vault, or nothing is left selected) the row is set back to the page that's showing.
     private var listSelection: Binding<SidebarSelection?> {
-        Binding(get: { section }, set: { if let new = $0 { pick(new) } })
+        Binding(get: { shownRow ?? section }, set: { new in
+            shownRow = new
+            if let new { pick(new) }
+            Task { @MainActor in shownRow = nil } // back to `section`, whichever it is now
+        })
     }
 
     private func nativeRow(_ s: VaultSection, in items: [VaultItem]) -> some View {
         SidebarLabel(s.title, symbol: s.symbol, tag: .section(s), count: Self.count(.section(s), in: items))
             .accessibilityElement(children: .combine) // "Favorites, 14" as one, as in the drawn sidebar
             .sidebarContextMenu(model.sidebarActions(for: .section(s)), selection: .section(s))
+            .sidebarCommandClick(SidebarSelection.section(s))
             .tag(SidebarSelection.section(s))
     }
 
@@ -793,6 +806,7 @@ private struct Sidebar: View {
         SidebarLabel(title, symbol: symbol, tag: destination, count: count)
             .accessibilityElement(children: .combine) // "Favorites, 14" as one, as in the drawn sidebar
             .sidebarContextMenu(model.sidebarActions(for: destination), selection: destination)
+            .sidebarCommandClick(destination)
             .tag(destination)
     }
 
@@ -842,6 +856,7 @@ private struct Sidebar: View {
         }
         .listStyle(.sidebar)
         .modifier(NoListAnimation())
+        .environment(\.sidebarCommandPick) { pick($0, command: true) }
         .background(SidebarCalmSelection())
         .scrollContentBackground(.hidden)
         .accessibilityIdentifier("sidebar")
@@ -1322,6 +1337,7 @@ private struct NativeSharedVaultRow: View {
             .accessibilityElement(children: .combine) // "Favorites, 14" as one, as in the drawn sidebar
             .sidebarContextMenu(model.sidebarActions(for: destination, name: org.name, organization: org), selection: destination)
             .opacity(model.vaultShown(org.id) ? 1 : 0.45)
+            .sidebarCommandClick(destination)
             .tag(destination)
         if tree.isEmpty {
             label
@@ -1348,6 +1364,7 @@ private struct NativeSharedFolderRow: View {
                 .accessibilityElement(children: .combine) // "Favorites, 14" as one, as in the drawn sidebar
                 .sidebarContextMenu(model.sidebarActions(for: destination, name: node.name, organization: org,
                                                          collection: org.children.first { $0.id == id }), selection: destination)
+                .sidebarCommandClick(destination)
                 .tag(destination)
         } else {
             SidebarLabel(verbatim: node.name, symbol: "rectangle.stack")
@@ -1387,6 +1404,7 @@ private struct NativeFolderRow: View {
                 Task { await model.move(itemIDs: ids, toFolderIn: node.folderIds) }
                 return true
             } isTargeted: { targeted = $0 }
+            .sidebarCommandClick(destination)
             .tag(destination)
     }
 
@@ -2564,6 +2582,28 @@ private struct SectionHeader: View {
     }
 }
 
+extension EnvironmentValues {
+    /// The standard sidebar's ⌘-click: a vault joins or leaves the vaults shown; any other row just opens.
+    @Entry var sidebarCommandPick: (SidebarSelection) -> Void = { _ in }
+}
+
+private extension View {
+    /// Takes a ⌘-click on a standard sidebar row before the table does: the table would deselect the row (or pick
+    /// it), leaving the sidebar and the page out of step.
+    func sidebarCommandClick(_ destination: SidebarSelection) -> some View {
+        modifier(SidebarCommandClick(destination: destination))
+    }
+}
+
+private struct SidebarCommandClick: ViewModifier {
+    let destination: SidebarSelection
+    @Environment(\.sidebarCommandPick) private var commandPick
+
+    func body(content: Content) -> some View {
+        content.gesture(TapGesture().modifiers(.command).onEnded { commandPick(destination) })
+    }
+}
+
 /// The standard lists change without animation: rows, groups and selection switch at once, as in Finder with
 /// reduced motion. (The app's motion belongs to the drawn lists.)
 private struct NoListAnimation: ViewModifier {
@@ -2607,8 +2647,6 @@ private struct ItemColumn: View {
     @Environment(AppModel.self) private var model
     @FocusState private var filterFocused: Bool
     @FocusState private var listFocused: Bool
-    /// The list had the keyboard focus last time it changed (to hand it on when the lists are swapped).
-    @State private var listHadFocus = false
 
     private func picked(_ item: VaultItem) -> Bool {
         model.multiSelection.isEmpty ? item.id == selection : model.multiSelection.contains(item.id)
@@ -2707,22 +2745,23 @@ private struct ItemColumn: View {
     /// A standard table, which VoiceOver reads like Mail's message list: "table", then each item as the arrow keys
     /// select it. The rows still draw their own selected card (`TableChrome`).
     private func nativeList(_ order: ItemSort) -> some View {
-        List(selection: tableSelection) {
-            ForEach(ItemSort.sections(items, by: order), id: \.title) { section in
-                Section {
-                    ForEach(section.items) { item in
-                        ItemRow(item: item, isSelected: picked(item), highlight: query)
-                            .accessibilityElement(children: .combine)
-                            .draggable(item.id) { ItemRow(item: item, isSelected: true).frame(width: 260) }
-                            .appContextMenu(model.itemContextActions(item))
-                            .listRowInsets(EdgeInsets(top: 3, leading: 6, bottom: 3, trailing: 6))
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(TableChrome())
-                    }
-                } header: {
-                    SectionHeader(title: section.title)
-                }
-                .listSectionSeparator(.hidden)
+        // Only items, no header rows: VoiceOver counts every row of the table, so with the A–Z (or month) headers in
+        // it, Airbnb would be "row 2 of 257" for 231 items. The headers are a rotor instead (VO-U), to jump to "O".
+        let sections = ItemSort.sections(items, by: order)
+        return List(selection: tableSelection) {
+            ForEach(items) { item in
+                ItemRow(item: item, isSelected: picked(item), highlight: query)
+                    .accessibilityElement(children: .combine)
+                    .draggable(item.id) { ItemRow(item: item, isSelected: true).frame(width: 260) }
+                    .appContextMenu(model.itemContextActions(item))
+                    .listRowInsets(EdgeInsets(top: 3, leading: 6, bottom: 3, trailing: 6))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(TableChrome())
+            }
+        }
+        .accessibilityRotor(order == .title ? Text("Letters") : Text("Months")) {
+            ForEach(sections.filter { !$0.items.isEmpty }, id: \.title) { section in
+                AccessibilityRotorEntry(Text(verbatim: section.title), id: section.items[0].id)
             }
         }
         .listStyle(.plain)
@@ -2788,10 +2827,15 @@ private struct ItemColumn: View {
                 if AssistiveTech.shared.prefersNativeLists { nativeList(order) } else { drawnList(order) }
             }
             .onChange(of: AssistiveTech.shared.prefersNativeLists) {
-                // The list was swapped under the keyboard focus: hand it to the new one.
-                if listHadFocus { Task { @MainActor in listFocused = true } }
+                // The list was swapped: if the keyboard focus went with the old one (it fell back to the window),
+                // hand it to the new one. Focus elsewhere, in a field say, stays put. (Not tracked as it changes:
+                // an onChange on the focus redrew the column mid-keystroke and broke the command palette.)
+                Task { @MainActor in
+                    if let window = NSApp.keyWindow, window.firstResponder == nil || window.firstResponder === window {
+                        listFocused = true
+                    }
+                }
             }
-            .onChange(of: listFocused) { _, focused in listHadFocus = focused }
             .thinScroller() // the app's slim scroller: on hover and while scrolling
             .background(Color.panel, in: .rect(cornerRadius: 18, style: .continuous))
             .overlay {

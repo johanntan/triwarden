@@ -2647,6 +2647,8 @@ private struct ItemColumn: View {
     @Environment(AppModel.self) private var model
     @FocusState private var filterFocused: Bool
     @FocusState private var listFocused: Bool
+    /// Ties the Letters/Months rotor's entries to the rows they jump to.
+    @Namespace private var rotorSpace
 
     private func picked(_ item: VaultItem) -> Bool {
         model.multiSelection.isEmpty ? item.id == selection : model.multiSelection.contains(item.id)
@@ -2758,10 +2760,12 @@ private struct ItemColumn: View {
         // Only items, no header rows: VoiceOver counts every row of the table, so with the A–Z (or month) headers in
         // it, Airbnb would be "row 2 of 257" for 231 items. The headers are a rotor instead (VO-U), to jump to "O".
         let sections = ItemSort.sections(items, by: order)
-        return List(selection: tableSelection) {
+        return ScrollViewReader { proxy in
+        List(selection: tableSelection) {
             ForEach(items) { item in
                 ItemRow(item: item, isSelected: picked(item), highlight: query)
                     .accessibilityElement(children: .combine)
+                    .accessibilityRotorEntry(id: item.id, in: rotorSpace)
                     .draggable(item.id) { ItemRow(item: item, isSelected: true).frame(width: 260) }
                     .appContextMenu(model.itemContextActions(item))
                     .listRowInsets(EdgeInsets(top: 3, leading: 6, bottom: 3, trailing: 6))
@@ -2771,7 +2775,14 @@ private struct ItemColumn: View {
         }
         .accessibilityRotor(order == .title ? Text("Letters") : Text("Months")) {
             ForEach(sections.filter { !$0.items.isEmpty }, id: \.title) { section in
-                AccessibilityRotorEntry(Text(verbatim: section.title), id: section.items[0].id)
+                let first = section.items[0].id
+                // A table only builds the rows on screen: bring the item in and select it, like typing its letter in
+                // Finder, so VoiceOver has a row to land on.
+                AccessibilityRotorEntry(Text(verbatim: section.title), id: first, in: rotorSpace) {
+                    if !model.multiSelection.isEmpty { model.multiSelection = [] }
+                    selection = first
+                    proxy.scrollTo(first)
+                }
             }
         }
         .listStyle(.plain)
@@ -2785,6 +2796,7 @@ private struct ItemColumn: View {
             guard !model.multiSelection.isEmpty else { return .ignored }
             withAnimation(.snappy(duration: 0.2)) { model.multiSelection = [] }
             return .handled
+        }
         }
     }
 
